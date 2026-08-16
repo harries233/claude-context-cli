@@ -3,6 +3,8 @@
 终端版 **Claude Code 上下文监控器**。一条命令，实时查看当前会话的 context 使用率、token 用量、大文件与优化建议。
 
 > 零依赖，只用 Node 内置模块，直接读取 Claude Code 本地数据（`~/.claude`）。
+>
+> **前置依赖**：运行时需要 Node.js（`node` 在 PATH 中）。Homebrew 不强制安装 node，请自行确保本机已有。
 
 ## ✨ 功能
 
