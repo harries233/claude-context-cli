@@ -1,0 +1,660 @@
+#!/usr/bin/env node
+/**
+ * claude-context — 终端版 Claude Code 上下文监控器。
+ *
+ * 零依赖，只用 Node 内置模块。读取 Claude Code 本地数据（~/.claude），
+ * 打印当前会话的 context 使用率 / token 用量 / 大文件 / 优化建议。
+ *
+ * 用法：
+ *   claude-context               显示当前工作目录会话的上下文
+ *   claude-context sessions      列出当前工作目录下的所有会话
+ *   claude-context --json        输出机器可读的 JSON
+ *   claude-context --max-tokens N  覆盖模型 context 容量（0 = 按模型自动检测）
+ *   claude-context --dir PATH    覆盖 Claude 数据目录（默认 ~/.claude）
+ *   claude-context --cwd PATH    把 PATH 当作工作目录（默认当前目录）
+ */
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+// ── 常量 ────────────────────────────────────────────────────────────────
+
+const VERSION = '0.1.0';
+
+/** 已知模型 → 最大 context 窗口（tokens）。与 VS Code 插件保持一致。 */
+const MODEL_CONTEXT_WINDOWS = {
+  // Anthropic Claude 系列（200K）
+  'claude-opus-4': 200000,
+  'claude-opus-4-1': 200000,
+  'claude-opus-4-5': 200000,
+  'claude-sonnet-4': 200000,
+  'claude-sonnet-4-5': 200000,
+  'claude-haiku-4-5': 200000,
+  'claude-3-7-sonnet': 200000,
+  'claude-3-5-sonnet': 200000,
+  'claude-3-5-haiku': 200000,
+  'claude-3-opus': 200000,
+  'claude-3-sonnet': 200000,
+  'claude-3-haiku': 200000,
+  // DeepSeek V4（官方 1M context；若网关/服务商封顶为 128K，请用 --max-tokens 覆盖）
+  'deepseek-v4-pro': 1000000,
+  'deepseek-v4-flash': 1000000,
+  'deepseek-v4': 1000000,
+  // DeepSeek V3 / 旧版（128K）
+  'deepseek-v3': 128000,
+  'deepseek-v3.1': 128000,
+  'deepseek-v3.2': 128000,
+  'deepseek-chat': 128000,
+  'deepseek-reasoner': 128000,
+  'deepseek-r1': 128000,
+};
+
+const DEFAULT_MAX_CONTEXT_TOKENS = 200000;
+const DEFAULT_THRESHOLDS = { warning: 70, critical: 85, danger: 95 };
+
+// ── 终端样式 ────────────────────────────────────────────────────────────
+
+const RESET = '\x1b[0m';
+const DIM = '\x1b[2m';
+const BOLD = '\x1b[1m';
+
+const LEVEL_STYLE = {
+  normal: { label: 'Context 正常', color: '\x1b[32m' },
+  warning: { label: 'Context 偏高，注意观察', color: '\x1b[33m' },
+  critical: { label: 'Context 即将耗尽，建议 /compact', color: '\x1b[31m' },
+  danger: { label: '强烈建议开启新 Session', color: '\x1b[1;31m' },
+};
+
+const LEVEL_ICON = {
+  normal: '✅',
+  warning: '🟡',
+  critical: '🔴',
+  danger: '⚠️',
+};
+
+// ── 通用工具 ────────────────────────────────────────────────────────────
+
+function hashCwd(cwd) {
+  // Claude Code 用 cwd 生成项目子目录名：把 '/' 替换成 '-'。
+  return cwd.replace(/\//g, '-');
+}
+
+function formatInt(n) {
+  return Math.round(n).toLocaleString('en-US');
+}
+
+function formatTokens(n) {
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(2) + 'M';
+  if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
+  return String(Math.round(n));
+}
+
+function formatDuration(ms) {
+  const totalSec = Math.floor(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}h ${m}m ${s}s`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function formatTime(ts) {
+  if (!ts) return '—';
+  return new Date(ts).toLocaleString();
+}
+
+function num(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** 粗略估算一段内容占用的 token 数（字符数 / 4）。 */
+function estimateTokens(content) {
+  if (content == null) return 0;
+  if (typeof content === 'string') return Math.round(content.length / 4);
+  try {
+    return Math.round(JSON.stringify(content).length / 4);
+  } catch {
+    return 0;
+  }
+}
+
+// ── 数据读取 ────────────────────────────────────────────────────────────
+
+/** 读取当前正在运行的 Session（~/.claude/sessions/*.json）。 */
+function listActiveSessions(dataDir) {
+  const dir = path.join(dataDir, 'sessions');
+  const result = [];
+  let files = [];
+  try {
+    files = fs.readdirSync(dir).filter((f) => f.endsWith('.json'));
+  } catch {
+    return result;
+  }
+  for (const f of files) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+      if (!raw.sessionId) continue;
+      result.push({
+        sessionId: raw.sessionId,
+        name: raw.name || raw.sessionId,
+        cwd: raw.cwd || '',
+        startedAt: raw.startedAt || 0,
+        pid: raw.pid,
+        active: true,
+      });
+    } catch {
+      // 忽略损坏的 session 元数据文件
+    }
+  }
+  return result;
+}
+
+/** 解析一个 JSONL 会话文件，返回聚合状态（含探测到的模型名）。 */
+function parseSessionFile(file, meta) {
+  let text = '';
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    text = '';
+  }
+
+  const acc = {
+    meta,
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    latestContextTokens: 0,
+    latestInputTokens: 0,
+    messageCount: 0,
+    largeFiles: new Map(),
+    toolFileById: new Map(),
+    lastActivityAt: 0,
+  };
+
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let entry;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    applyEntry(acc, entry);
+  }
+
+  return acc;
+}
+
+function applyEntry(acc, entry) {
+  const type = entry.type;
+
+  // 最后活动时间
+  const ts = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
+  if (!Number.isNaN(ts) && ts > acc.lastActivityAt) acc.lastActivityAt = ts;
+
+  // 会话标题
+  if (type === 'ai-title' && typeof entry.aiTitle === 'string') {
+    acc.meta.name = entry.aiTitle;
+    return;
+  }
+
+  const message = entry.message;
+  if (!message || typeof message !== 'object') return;
+
+  // 模型名（仅首次）
+  if (typeof message.model === 'string' && !acc.meta.model) {
+    acc.meta.model = message.model;
+  }
+
+  // 消息计数：只统计顶层 user / assistant
+  if (type === 'user' || type === 'assistant') acc.messageCount++;
+
+  // token 用量（仅 assistant 消息携带 usage）
+  const usage = message.usage;
+  if (usage && typeof usage === 'object') {
+    const input = num(usage.input_tokens);
+    const cacheCreation = num(usage.cache_creation_input_tokens);
+    const cacheRead = num(usage.cache_read_input_tokens);
+    const output = num(usage.output_tokens);
+
+    acc.totalInputTokens += input;
+    acc.totalOutputTokens += output;
+    acc.latestInputTokens = input;
+    acc.latestContextTokens = input + cacheCreation + cacheRead;
+  }
+
+  // 扫描内容块，找出占用 token 较大的文件
+  const content = message.content;
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'tool_use') {
+        const name = String(block.name || '');
+        const input = block.input || {};
+        const fp = input.file_path || input.path || input.uri;
+        if (block.id && fp && /read|open|edit|write|view/i.test(name)) {
+          acc.toolFileById.set(String(block.id), String(fp));
+        }
+      } else if (block.type === 'tool_result') {
+        const est = estimateTokens(block.content);
+        if (est > 0) {
+          const id = block.tool_use_id ? String(block.tool_use_id) : undefined;
+          const key = (id && acc.toolFileById.get(id)) || '(工具输出)';
+          acc.largeFiles.set(key, (acc.largeFiles.get(key) || 0) + est);
+        }
+      }
+    }
+  }
+}
+
+function finalizeStats(acc, maxTokens, now) {
+  const contextTokens = acc.latestContextTokens || acc.latestInputTokens;
+  const contextPercent =
+    maxTokens > 0 ? Math.min(100, Math.round((contextTokens / maxTokens) * 100)) : 0;
+
+  const largeFiles = Array.from(acc.largeFiles.entries())
+    .map(([p, estimatedTokens]) => ({ path: p, estimatedTokens }))
+    .sort((a, b) => b.estimatedTokens - a.estimatedTokens)
+    .slice(0, 10);
+
+  return {
+    meta: acc.meta,
+    contextTokens,
+    maxContextTokens: maxTokens,
+    contextPercent,
+    totalInputTokens: acc.totalInputTokens,
+    totalOutputTokens: acc.totalOutputTokens,
+    messageCount: acc.messageCount,
+    elapsedMs: Math.max(0, now - acc.meta.startedAt),
+    largeFiles,
+    lastActivityAt: acc.lastActivityAt,
+  };
+}
+
+function fileMtime(file) {
+  try {
+    return fs.statSync(file).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function fileBirthtime(file) {
+  try {
+    return fs.statSync(file).birthtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function resolveMaxTokens(model, configured) {
+  if (configured > 0) return configured;
+  if (model && MODEL_CONTEXT_WINDOWS[model]) return MODEL_CONTEXT_WINDOWS[model];
+  return DEFAULT_MAX_CONTEXT_TOKENS;
+}
+
+/** 构建某个工作区目录下所有 Session 的统计。 */
+function buildSessionStats(dataDir, cwd, activeSessions, configuredMax, now) {
+  const dir = path.join(dataDir, 'projects', hashCwd(cwd));
+  let files = [];
+  try {
+    files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl'));
+  } catch {
+    return [];
+  }
+
+  const activeById = new Map(activeSessions.map((a) => [a.sessionId, a]));
+  const result = [];
+
+  for (const f of files) {
+    const file = path.join(dir, f);
+    const sessionId = f.replace(/\.jsonl$/, '');
+    const activeMeta = activeById.get(sessionId);
+
+    let meta;
+    if (activeMeta) {
+      meta = { ...activeMeta, lastModifiedAt: fileMtime(file) };
+    } else {
+      meta = {
+        sessionId,
+        name: sessionId.slice(0, 8),
+        cwd,
+        startedAt: fileBirthtime(file),
+        active: false,
+        lastModifiedAt: fileMtime(file),
+      };
+    }
+
+    // 先解析（从中探测模型名），再据此解析模型 context 容量
+    const acc = parseSessionFile(file, meta);
+    const max = resolveMaxTokens(acc.meta.model, configuredMax);
+    result.push(finalizeStats(acc, max, now));
+  }
+
+  return result;
+}
+
+/**
+ * 确定「当前」Session：
+ *   1. cwd 匹配且 active 的最新 Session
+ *   2. 最新的 active Session
+ *   3. 列表中最后修改的 Session
+ */
+function resolveCurrentSession(sessions, active, cwd) {
+  const activeMatching = active
+    .filter((a) => a.cwd === cwd)
+    .sort((a, b) => b.startedAt - a.startedAt);
+  if (activeMatching.length > 0) {
+    const found = sessions.find((s) => s.meta.sessionId === activeMatching[0].sessionId);
+    if (found) return found;
+  }
+
+  const activeSorted = [...active].sort((a, b) => b.startedAt - a.startedAt);
+  if (activeSorted.length > 0) {
+    const found = sessions.find((s) => s.meta.sessionId === activeSorted[0].sessionId);
+    if (found) return found;
+  }
+
+  if (sessions.length > 0) {
+    return [...sessions].sort(
+      (a, b) => (b.meta.lastModifiedAt || 0) - (a.meta.lastModifiedAt || 0)
+    )[0];
+  }
+  return null;
+}
+
+function evaluateWarningLevel(percent, t) {
+  if (percent >= t.danger) return 'danger';
+  if (percent >= t.critical) return 'critical';
+  if (percent >= t.warning) return 'warning';
+  return 'normal';
+}
+
+function generateSuggestions(stats, t) {
+  const p = stats.contextPercent;
+  const out = [];
+  if (p >= t.danger) out.push(`⚠️  Context 已超过 ${t.danger}%，强烈建议开启新 Session 以释放上下文。`);
+  if (p >= t.critical) out.push(`🔴 Context 超过 ${t.critical}%，建议执行 /compact 压缩上下文。`);
+  if (p >= t.warning) out.push(`🟡 Context 超过 ${t.warning}%，后续长输出可能触发截断，请留意。`);
+  if (stats.messageCount > 100) out.push(`💬 本会话已产生 ${stats.messageCount} 条消息，可考虑 /compact 或新建 Session。`);
+  if (stats.largeFiles.length > 0) {
+    const top = stats.largeFiles[0];
+    out.push(`📄 占用 token 最多的文件：${top.path}（约 ${formatTokens(top.estimatedTokens)} tokens）。`);
+  }
+  if (out.length === 0) out.push('✅ Context 使用正常，无需处理。');
+  return out;
+}
+
+// ── 渲染 ────────────────────────────────────────────────────────────────
+
+function colorize(text, code, enabled) {
+  return enabled ? code + text + RESET : text;
+}
+
+function gauge(percent, enabled) {
+  const width = 40;
+  const filled = Math.round((Math.min(100, percent) / 100) * width);
+  const bar = '█'.repeat(filled) + '░'.repeat(width - filled);
+  return `[${colorize(bar, DIM, enabled)}] ${percent}%`;
+}
+
+function printDashboard(current, cwd, usedFallback, color) {
+  const dim = (s) => colorize(s, DIM, color);
+  const bold = (s) => colorize(s, BOLD, color);
+  const label = (k) => dim(k.padEnd(10));
+
+  console.log(bold('Claude Code Context Monitor'));
+  console.log(dim('─'.repeat(42)));
+  console.log();
+
+  if (!current) {
+    console.log('  未找到会话数据。');
+    console.log(`  工作目录：${cwd}`);
+    console.log(`  数据目录：${path.join(os.homedir(), '.claude')}`);
+    console.log();
+    console.log('  提示：请在 Claude Code 项目目录下运行，或用 --cwd 指定。');
+    return;
+  }
+
+  const s = current;
+  const level = evaluateWarningLevel(s.contextPercent, DEFAULT_THRESHOLDS);
+  const style = LEVEL_STYLE[level];
+
+  const kv = (k, v) => console.log(`  ${label(k)} ${v}`);
+
+  kv('Session', s.meta.name);
+  kv('Model', s.meta.model || '（未知）');
+  console.log(`  ${label('Context')} ${formatInt(s.contextTokens)} / ${formatInt(s.maxContextTokens)} tokens`);
+  console.log(`  ${''.padEnd(10)} ${gauge(s.contextPercent, color)}`);
+  console.log(
+    `  ${label('Input')} ${formatTokens(s.totalInputTokens)} tok   ` +
+      `${label('Output')} ${formatTokens(s.totalOutputTokens)} tok`
+  );
+  console.log(
+    `  ${label('Messages')} ${s.messageCount}   ` +
+      `${label('Runtime')} ${formatDuration(s.elapsedMs)}`
+  );
+  console.log(
+    `  ${label('Status')} ${colorize(LEVEL_ICON[level] + ' ' + style.label, style.color, color)}`
+  );
+
+  if (usedFallback) {
+    console.log();
+    console.log(dim(`  （当前目录无会话，已回退到最新活跃会话：${cwd}）`));
+  }
+
+  if (s.largeFiles.length > 0) {
+    console.log();
+    console.log(bold('  占用较大的文件'));
+    for (const lf of s.largeFiles.slice(0, 5)) {
+      console.log(`    ${lf.path}  ${dim('~' + formatTokens(lf.estimatedTokens) + ' tok')}`);
+    }
+  }
+
+  const suggestions = generateSuggestions(s, DEFAULT_THRESHOLDS);
+  console.log();
+  console.log(bold('  建议'));
+  for (const tip of suggestions) {
+    console.log(`    ${tip}`);
+  }
+  console.log();
+}
+
+function printSessions(cwd, sessions, active, color) {
+  const dim = (s) => colorize(s, DIM, color);
+  const bold = (s) => colorize(s, BOLD, color);
+  const activeIds = new Set(active.map((a) => a.sessionId));
+
+  console.log(bold(`Claude Code Sessions · ${cwd}`));
+  console.log(dim('─'.repeat(42)));
+
+  if (sessions.length === 0) {
+    console.log('  （无会话记录）');
+    return;
+  }
+
+  const rows = sessions
+    .sort((a, b) => (b.meta.lastModifiedAt || 0) - (a.meta.lastModifiedAt || 0))
+    .map((s) => {
+      const level = evaluateWarningLevel(s.contextPercent, DEFAULT_THRESHOLDS);
+      return {
+        id: s.meta.sessionId.slice(0, 8),
+        active: activeIds.has(s.meta.sessionId) ? '●' : ' ',
+        name: s.meta.name,
+        ctx: String(s.contextPercent).padStart(3) + '%',
+        ctxColor: LEVEL_STYLE[level].color,
+        tokens: `${formatTokens(s.contextTokens)}/${formatTokens(s.maxContextTokens)}`,
+        msgs: String(s.messageCount),
+        updated: formatTime(s.lastActivityAt || s.meta.lastModifiedAt),
+      };
+    });
+
+  const idW = Math.max(2, ...rows.map((r) => r.id.length));
+  const nameW = Math.max(4, ...rows.map((r) => r.name.length));
+  const ctxW = 4;
+  const tokW = Math.max(6, ...rows.map((r) => r.tokens.length));
+  const msgW = Math.max(4, ...rows.map((r) => r.msgs.length));
+
+  const header =
+    `  ${dim('ID'.padEnd(idW))}  ` +
+    `${dim('●')}  ` +
+    `${dim('Name'.padEnd(nameW))}  ` +
+    `${dim('Ctx'.padEnd(ctxW))}  ` +
+    `${dim('Tokens'.padEnd(tokW))}  ` +
+    `${dim('Msgs'.padEnd(msgW))}  ` +
+    dim('Updated');
+  console.log(header);
+  console.log(dim('  ' + '─'.repeat(idW + nameW + ctxW + tokW + msgW + 34)));
+
+  for (const r of rows) {
+    const line =
+      `  ${r.id.padEnd(idW)}  ` +
+      `${r.active}  ` +
+      `${r.name.padEnd(nameW)}  ` +
+      `${colorize(r.ctx.padEnd(ctxW), r.ctxColor, color)}  ` +
+      `${r.tokens.padEnd(tokW)}  ` +
+      `${r.msgs.padEnd(msgW)}  ` +
+      r.updated;
+    console.log(line);
+  }
+  console.log(dim(`\n  ● = 正在运行（${active.length} 个活跃会话）`));
+}
+
+// ── 参数解析 ────────────────────────────────────────────────────────────
+
+function strArg(argv, i, flag) {
+  if (i >= argv.length || argv[i] == null) {
+    console.error(`错误：${flag} 需要跟一个值`);
+    process.exit(2);
+  }
+  return argv[i];
+}
+
+function intArg(argv, i, flag) {
+  const v = strArg(argv, i, flag);
+  const n = Number(v);
+  if (!Number.isFinite(n)) {
+    console.error(`错误：${flag} 需要数字，收到 "${v}"`);
+    process.exit(2);
+  }
+  return n;
+}
+
+function parseArgs(argv) {
+  const o = {
+    help: false,
+    version: false,
+    json: false,
+    sessions: false,
+    noColor: false,
+    maxTokens: 0,
+    dataDir: '',
+    cwd: '',
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === 'sessions' || a === 'list' || a === 'ls') {
+      o.sessions = true;
+    } else if (a === '--json' || a === '-j') {
+      o.json = true;
+    } else if (a === '--no-color') {
+      o.noColor = true;
+    } else if (a === '--help' || a === '-h') {
+      o.help = true;
+    } else if (a === '--version' || a === '-v') {
+      o.version = true;
+    } else if (a === '--max-tokens' || a === '-m') {
+      o.maxTokens = intArg(argv, ++i, a);
+    } else if (a === '--dir' || a === '-d') {
+      o.dataDir = strArg(argv, ++i, a);
+    } else if (a === '--cwd' || a === '-c') {
+      o.cwd = strArg(argv, ++i, a);
+    } else if (a.startsWith('--max-tokens=')) {
+      o.maxTokens = Number(a.slice('--max-tokens='.length)) || 0;
+    } else if (a.startsWith('--dir=')) {
+      o.dataDir = a.slice('--dir='.length);
+    } else if (a.startsWith('--cwd=')) {
+      o.cwd = a.slice('--cwd='.length);
+    } else {
+      console.error(`未知参数：${a}`);
+      process.exit(2);
+    }
+  }
+  return o;
+}
+
+function printHelp() {
+  console.log(`claude-context ${VERSION} — 终端版 Claude Code 上下文监控器
+
+用法：
+  claude-context                显示当前会话的上下文用量
+  claude-context sessions       列出当前目录下的所有会话
+  claude-context --json         输出 JSON（机器可读）
+
+选项：
+  -m, --max-tokens N    覆盖模型 context 容量（0 = 按模型自动检测）
+  -d, --dir PATH        覆盖 Claude 数据目录（默认 ~/.claude）
+  -c, --cwd PATH        把 PATH 当作工作目录（默认当前目录）
+      --no-color        关闭彩色输出
+  -h, --help            显示帮助
+  -v, --version         显示版本
+`);
+}
+
+// ── 主流程 ──────────────────────────────────────────────────────────────
+
+function main(argv) {
+  const opts = parseArgs(argv);
+  if (opts.help) return printHelp();
+  if (opts.version) return console.log(VERSION);
+
+  const color = !opts.noColor && Boolean(process.stdout.isTTY);
+  const dataDir = opts.dataDir
+    ? opts.dataDir.replace(/^~(?=$|\/)/, os.homedir())
+    : path.join(os.homedir(), '.claude');
+  const now = Date.now();
+
+  const active = listActiveSessions(dataDir);
+
+  // 确定目标工作目录
+  let cwd = opts.cwd || process.cwd();
+  let sessions = buildSessionStats(dataDir, cwd, active, opts.maxTokens, now);
+  let usedFallback = false;
+  if (sessions.length === 0 && active.length > 0) {
+    const latest = [...active].sort((a, b) => b.startedAt - a.startedAt)[0];
+    if (latest.cwd && latest.cwd !== cwd) {
+      usedFallback = true;
+      cwd = latest.cwd;
+      sessions = buildSessionStats(dataDir, cwd, active, opts.maxTokens, now);
+    }
+  }
+
+  const current = resolveCurrentSession(sessions, active, cwd);
+  const warningLevel = current
+    ? evaluateWarningLevel(current.contextPercent, DEFAULT_THRESHOLDS)
+    : 'normal';
+  const suggestions = current ? generateSuggestions(current, DEFAULT_THRESHOLDS) : [];
+
+  if (opts.json) {
+    const out = { cwd, dataDir, current, sessions, warningLevel, suggestions, updatedAt: now };
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (opts.sessions) {
+    printSessions(cwd, sessions, active, color);
+  } else {
+    printDashboard(current, cwd, usedFallback, color);
+  }
+}
+
+try {
+  main(process.argv.slice(2));
+} catch (e) {
+  console.error('claude-context 运行出错：', e && e.message ? e.message : e);
+  process.exit(1);
+}
